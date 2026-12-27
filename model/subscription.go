@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -2005,4 +2006,46 @@ func AddUserSubscriptionTokens(userSubscriptionId int, tokens int64) error {
 	return DB.Model(&UserSubscription{}).
 		Where("id = ? AND token_limit_total > 0", userSubscriptionId).
 		UpdateColumn("token_used", gorm.Expr("token_used + ?", tokens)).Error
+}
+
+// SettleUserSubscriptionDelta applies a post-request settlement delta and
+// returns the amount actually applied to AmountUsed. Unlike
+// PostConsumeUserSubscriptionDelta, which refuses overruns during reservation,
+// a positive delta that exceeds the remaining allowance fills the subscription
+// to AmountTotal and logs the uncovered part so subsequent requests do not keep
+// passing small pre-consumes on an unexhausted plan.
+func SettleUserSubscriptionDelta(userSubscriptionId int, delta int64) (applied int64, err error) {
+	if userSubscriptionId <= 0 {
+		return 0, errors.New("invalid userSubscriptionId")
+	}
+	if delta == 0 {
+		return 0, nil
+	}
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		var sub UserSubscription
+		if err := lockForUpdate(tx).
+			Where("id = ?", userSubscriptionId).
+			First(&sub).Error; err != nil {
+			return err
+		}
+		charge := delta
+		if charge > 0 {
+			limit := int64(math.MaxInt64)
+			if sub.AmountTotal > 0 {
+				limit = sub.AmountTotal
+			}
+			charge = min(charge, max(limit-max(sub.AmountUsed, 0), 0))
+		}
+		newUsed := max(sub.AmountUsed+charge, 0)
+		applied = newUsed - sub.AmountUsed
+		sub.AmountUsed = newUsed
+		return tx.Save(&sub).Error
+	})
+	if err != nil {
+		return 0, err
+	}
+	if delta > 0 && applied < delta {
+		common.SysLog(common.LogText("subscription %d exhausted at settlement, %d quota of the final delta uncovered", userSubscriptionId, delta-applied))
+	}
+	return applied, nil
 }

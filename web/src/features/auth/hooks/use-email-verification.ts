@@ -29,8 +29,8 @@ import { sendEmailVerification } from '../api'
 import { EMAIL_VERIFICATION_COUNTDOWN } from '../constants'
 
 interface UseEmailVerificationOptions {
-  turnstileToken?: string
-  validateTurnstile?: () => boolean
+  /** Consumes the one-time Turnstile token (upstream contract). */
+  consumeTurnstileToken: () => string | null
   /** Solved GeeTest challenge, when this deployment guards the send. */
   geetestPayload?: string
   validateGeetest?: () => boolean
@@ -41,7 +41,7 @@ interface UseEmailVerificationOptions {
 /**
  * Hook for managing email verification code sending
  */
-export function useEmailVerification(options?: UseEmailVerificationOptions) {
+export function useEmailVerification(options: UseEmailVerificationOptions) {
   const [isSending, setIsSending] = useState(false)
   const {
     secondsLeft,
@@ -58,29 +58,32 @@ export function useEmailVerification(options?: UseEmailVerificationOptions) {
       return false
     }
 
-    // Validate turnstile if validation function is provided
-    if (options?.validateTurnstile && !options.validateTurnstile()) {
-      return false
-    }
-    if (options?.validateGeetest && !options.validateGeetest()) {
+    if (options.validateGeetest && !options.validateGeetest()) {
       return false
     }
 
-    // The challenge is single-use, so spend it before the request and let the
-    // operator solve a new one if this send is rejected.
-    const geetestPayload = options?.geetestPayload
-    options?.resetGeetest?.()
+    // Turnstile is spent by the caller's consume function; the GeeTest
+    // challenge is also single-use, so spend it before the request and let
+    // the operator solve a new one if this send is rejected.
+    const turnstileToken = options.consumeTurnstileToken()
+    if (turnstileToken === null) return false
+    const geetestPayload = options.geetestPayload
+    options.resetGeetest?.()
 
     setIsSending(true)
     try {
       const res = await sendEmailVerification(
         email,
-        options?.turnstileToken,
+        turnstileToken,
         geetestPayload
       )
       if (res?.success) {
         startCountdown()
-        toast.success(i18next.t('Verification email sent'))
+        toast.success(
+          i18next.t(
+            'If this email is available for registration, we will send a verification code.'
+          )
+        )
         return true
       }
       handleServerError(
